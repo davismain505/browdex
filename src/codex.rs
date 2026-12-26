@@ -1,8 +1,13 @@
 use std::{collections::HashMap, path::PathBuf, process::Stdio};
 
+use crate::{
+    events::{Client, Events},
+    store::{Admission, Store},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio::time::{Duration, interval, timeout};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command as Process},
@@ -10,71 +15,9 @@ use tokio::{
 
 use crate::response::{Answer, INSTRUCTIONS, Prompt};
 
-type Client = mpsc::Sender<Value>;
-
 pub enum Command {
     Attach(Client),
     Input(Client, Value),
-}
-
-// One project can be open in several tabs. Broadcast only project metadata.
-// Tool events, approvals and answers always go to the tab that asked.
-#[derive(Default)]
-struct Events {
-    clients: Vec<Client>,
-    models: Option<Value>,
-    ready: Option<Value>,
-    owner: Option<Client>,
-    discovery: Vec<Client>,
-}
-
-impl Events {
-    fn attach(&mut self, client: Client) {
-        self.clients.retain(|c| !c.is_closed());
-        for event in [&self.models, &self.ready].into_iter().flatten() {
-            let _ = client.try_send(event.clone());
-        }
-        self.clients.push(client);
-    }
-
-    fn emit(&mut self, event: Value) -> Result<()> {
-        match event["type"].as_str() {
-            Some("ready" | "models" | "error") => {
-                if event["type"] == "ready" {
-                    self.ready = Some(event.clone());
-                }
-                if event["type"] == "models" {
-                    self.models = Some(event.clone());
-                }
-                for client in &self.clients {
-                    let _ = client.try_send(event.clone());
-                }
-            }
-            Some("servers") => {
-                for client in self.discovery.drain(..) {
-                    let _ = client.try_send(event.clone());
-                }
-            }
-            _ => {
-                if let Some(owner) = &self.owner
-                    && let Err(mpsc::error::TrySendError::Full(_)) = owner.try_send(event.clone())
-                {
-                    bail!("Browser stopped consuming project events");
-                }
-                if event["type"] == "done" || event["type"] == "failed" {
-                    self.owner = None;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn disconnected(&self) {
-        match &self.owner {
-            Some(client) => client.closed().await,
-            None => std::future::pending().await,
-        }
-    }
 }
 
 async fn write(pipe: &mut ChildStdin, value: Value) -> Result<()> {
@@ -100,26 +43,45 @@ struct Session {
     file_changes: HashMap<String, Value>,
 }
 
-pub async fn run(path: PathBuf, mut input: mpsc::Receiver<Command>) {
-    let mut events = Events::default();
-    let Some(Command::Attach(client)) = input.recv().await else {
-        return;
-    };
-    events.attach(client);
-    if let Err(error) = serve(path, &mut input, &mut events).await {
-        let _ = events.emit(json!({"type":"error","message":format!("{error:#}")}));
+pub async fn run(path: PathBuf, store: Store, mut input: mpsc::Receiver<Command>) {
+    while let Some(command) = input.recv().await {
+        let Command::Attach(client) = command else {
+            continue;
+        };
+        let mut events = Events::new(path.clone(), store.clone());
+        events.attach(client);
+        let mut force = store.force.subscribe();
+        if *force.borrow() {
+            continue;
+        }
+        let result = serve(&path, &mut input, &mut events, &mut force).await;
+        if events.current.is_some() && events.terminal.is_none() {
+            let reason = match &result {
+                Ok(()) => "Interrupted by reload".to_owned(),
+                Err(error) => format!("Interrupted. {error:#}"),
+            };
+            let _ = events.emit(json!({"type":"failed","interrupted":true,"message":reason}));
+        }
+        while events.terminal.is_some() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            events.commit();
+        }
+        if let Err(error) = result {
+            events.broadcast(json!({"type":"error","message":format!("{error:#}")}));
+        }
     }
 }
 
 async fn serve(
-    path: PathBuf,
+    path: &std::path::Path,
     input: &mut mpsc::Receiver<Command>,
     events: &mut Events,
+    force: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     ensure!(path.canonicalize()? == path, "Project directory changed");
     let mut child = Process::new("codex")
-        .current_dir(&path)
-        .env("PWD", &path)
+        .current_dir(path)
+        .env("PWD", path)
         .arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -140,24 +102,40 @@ async fn serve(
     )
     .await?;
 
-    loop {
-        tokio::select! {
-            command = input.recv() => match command {
-                Some(Command::Attach(client)) => events.attach(client),
-                Some(Command::Input(client, msg)) => {
-                    session.browser(&path, events, client, &mut pipe, msg).await?;
+    let mut tick = interval(Duration::from_millis(500));
+    let work = async {
+        loop {
+            tokio::select! {
+                command = input.recv() => match command {
+                    Some(Command::Attach(client)) => events.attach(client),
+                    Some(Command::Input(client, msg)) => {
+                        session.browser(path, events, client, &mut pipe, msg).await?;
+                    }
+                    None => return Ok(()),
+                },
+                _ = tick.tick() => {
+                    events.commit();
+                    if events.idle() { return Ok(()); }
+                },
+                line = lines.next_line() => {
+                    let line = line?.context("Codex exited. Check your Codex installation and configuration.")?;
+                    session.receive(path, events, &mut pipe, serde_json::from_str(&line)?).await?;
                 }
-                None => return Ok(()),
-            },
-            _ = events.disconnected(), if !session.stopping => {
-                session.stop(&mut pipe).await?;
-            }
-            line = lines.next_line() => {
-                let line = line?.context("Codex exited. Check your Codex installation and configuration.")?;
-                session.receive(&path, events, &mut pipe, serde_json::from_str(&line)?).await?;
             }
         }
-    }
+    };
+    let result = tokio::select! {
+        result=work => result,
+        _=async {let _=force.wait_for(|forced| *forced).await;} => {
+            events.invalidate();
+            if session.prompt.is_some() {
+                let _=timeout(Duration::from_millis(200),session.stop(&mut pipe)).await;
+            }
+            Ok(())
+        }
+    };
+    let _ = timeout(Duration::from_secs(2), child.kill()).await;
+    result
 }
 
 impl Session {
@@ -182,34 +160,45 @@ impl Session {
         pipe: &mut ChildStdin,
         msg: Value,
     ) -> Result<()> {
-        let owns_turn = events
-            .owner
-            .as_ref()
-            .is_some_and(|c| c.same_channel(&client));
+        let matches_turn = events.current.is_some()
+            && msg["turnId"].as_str() == events.current.as_deref()
+            && events.terminal.is_none()
+            && !*events.store.force.borrow();
+        let reject = |error: String| {
+            let _ =
+                client.try_send(json!({"type":"rejected","message":error,"turnId":msg["turnId"]}));
+        };
         match msg["type"].as_str() {
             Some("ask") => {
-                if self.prompt.is_some() {
-                    let _ = client.try_send(json!({"type":"failed","message":"This project is busy in another tab. Try again when its turn finishes."}));
-                    return Ok(());
-                }
-                let Ok(prompt) = serde_json::from_value::<Prompt>(msg) else {
-                    let _ = client.try_send(json!({"type":"failed","message":"Invalid question"}));
+                let Ok(prompt) = serde_json::from_value::<Prompt>(msg.clone()) else {
+                    reject("Invalid question".into());
                     return Ok(());
                 };
                 if events.ready.is_none() {
-                    let _ = client
-                        .try_send(json!({"type":"failed","message":"Wait for Codex to connect"}));
+                    reject("Wait for Codex to connect".into());
                     return Ok(());
                 }
                 let text = match prompt.text() {
                     Ok(text) => text,
-                    Err(error) => {
-                        let _ =
-                            client.try_send(json!({"type":"failed","message":error.to_string()}));
+                    Err(e) => {
+                        reject(e.to_string());
                         return Ok(());
                     }
                 };
-                events.owner = Some(client);
+                match events.store.admit(path, &msg) {
+                    Ok(Admission::New) => {
+                        events.current = msg["turnId"].as_str().map(str::to_owned);
+                        events.publish();
+                    }
+                    Ok(Admission::Duplicate) => {
+                        let _ = client.try_send(events.snapshot());
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        reject(format!("{e:#}"));
+                        return Ok(());
+                    }
+                }
                 let params = json!({
                     "ephemeral":true, "cwd":path,
                     "model":prompt.model, "developerInstructions":INSTRUCTIONS,
@@ -228,13 +217,31 @@ impl Session {
                 }
                 Ok(())
             }
-            Some("stop") if owns_turn && !self.stopping => self.stop(pipe).await,
-            Some("reply") if owns_turn => {
+            Some("delete" | "clear" | "rename") => {
+                match events.store.edit(path, &msg) {
+                    Ok(()) => events.publish(),
+                    Err(e) => reject(format!("{e:#}")),
+                }
+                Ok(())
+            }
+            Some("stop") if matches_turn && !self.stopping => {
+                events.invalidate();
+                self.requests.clear();
+                self.stop(pipe).await
+            }
+            Some("reply") if matches_turn && !self.stopping => {
                 let id = &msg["id"];
                 if let Some(request) = self.requests.remove(&id.to_string()) {
                     let result = approval(&request, &msg);
                     write(pipe, json!({"id":id, "result":result})).await?;
+                    events.emit(json!({"type":"resolved","id":id}))?;
+                } else {
+                    reject("This request has already been resolved.".into());
                 }
+                Ok(())
+            }
+            Some("stop" | "reply") => {
+                reject("This turn is no longer active.".into());
                 Ok(())
             }
             _ => Ok(()),
@@ -258,6 +265,19 @@ impl Session {
                     | "item/permissions/requestApproval"
                     | "mcpServer/elicitation/request"
                     | "item/tool/requestUserInput" => {
+                        if self.stopping
+                            || self.thread.is_none()
+                            || params["threadId"].as_str() != self.thread.as_deref()
+                            || (params["turnId"].is_string()
+                                && self.turn.is_some()
+                                && params["turnId"].as_str() != self.turn.as_deref())
+                        {
+                            return write(
+                                pipe,
+                                json!({"id":id,"error":{"code":-32602,"message":"Inactive turn"}}),
+                            )
+                            .await;
+                        }
                         let changes = params["itemId"]
                             .as_str()
                             .and_then(|id| self.file_changes.get(id));
@@ -451,26 +471,6 @@ fn approval(request: &Value, reply: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tabs_share_metadata_but_only_the_owner_sees_turn_events() {
-        let (first, mut inbox) = mpsc::channel(8);
-        let (second, mut other) = mpsc::channel(8);
-        let mut events = Events::default();
-        events.attach(first.clone());
-        let ready = json!({"type":"ready","workspace":"alpha"});
-        events.emit(ready.clone()).unwrap();
-        events.attach(second);
-        assert_eq!(inbox.try_recv().unwrap(), ready);
-        assert_eq!(other.try_recv().unwrap(), ready);
-        events.owner = Some(first);
-        for kind in ["request", "activity", "done"] {
-            events.emit(json!({"type":kind})).unwrap();
-            assert_eq!(inbox.try_recv().unwrap()["type"], kind);
-            assert!(other.try_recv().is_err());
-        }
-        assert!(events.owner.is_none());
-    }
 
     #[test]
     fn approval_is_explicit_and_never_persistent() {

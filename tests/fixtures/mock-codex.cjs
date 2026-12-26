@@ -51,7 +51,7 @@ require('node:readline')
         );
       } else {
         const respond = () => done(name + ' ' + question + ' ' + history.length);
-        if (['slow', 'cancel'].includes(question)) onSignal(question, respond);
+        if (['slow', 'cancel', 'detached'].includes(question)) onSignal(question, respond);
         else respond();
       }
     }
@@ -60,6 +60,9 @@ require('node:readline')
       reply({});
       notify('turn/completed', { turn: { status: 'interrupted' } });
     }
-    if (id === 42) done(name + ' ' + result.decision);
+    if (id === 42) {
+      fs.appendFileSync(process.env.RUN_LOG + '.decisions', name + ' ' + result.decision + '\n');
+      done(name + ' ' + result.decision);
+    }
     if (method === 'thread/unsubscribe') reply({});
   });

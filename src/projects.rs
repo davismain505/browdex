@@ -8,34 +8,35 @@ use axum::extract::ws::{Message, WebSocket};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use crate::codex;
+use crate::{codex, store::Store};
 
-/// A project has one Codex subprocess shared by all connected tabs. The final
-/// tab dropping its sender closes the worker's input and releases the child.
+/// Project actors serialize attachment, submissions, approvals and Codex events.
 pub struct Project {
     id: String,
     path: PathBuf,
-    worker: Mutex<Option<mpsc::WeakSender<codex::Command>>>,
+    store: Store,
+    worker: Mutex<Option<mpsc::Sender<codex::Command>>>,
 }
 
 impl Project {
     fn worker(&self) -> mpsc::Sender<codex::Command> {
         let mut current = self.worker.lock().unwrap();
-        if let Some(tx) = current.as_ref().and_then(mpsc::WeakSender::upgrade)
+        if let Some(tx) = current.as_ref()
             && !tx.is_closed()
         {
-            return tx;
+            return tx.clone();
         }
         let (tx, rx) = mpsc::channel(32);
-        *current = Some(tx.downgrade());
-        tokio::spawn(codex::run(self.path.clone(), rx));
+        *current = Some(tx.clone());
+        tokio::spawn(codex::run(self.path.clone(), self.store.clone(), rx));
         tx
     }
 
     pub async fn connect(&self, ws: &mut WebSocket) -> Result<()> {
         let worker = self.worker();
         let (out, mut events) = mpsc::channel(64);
-        worker.send(codex::Command::Attach(out.clone())).await?;
+        let sender = out.downgrade();
+        worker.send(codex::Command::Attach(out)).await?;
         loop {
             tokio::select! {
                 event = events.recv() => {
@@ -44,7 +45,8 @@ impl Project {
                 }
                 message = ws.recv() => match message {
                     Some(Ok(Message::Text(text))) => {
-                        worker.send(codex::Command::Input(out.clone(), serde_json::from_str(&text)?)).await?;
+                        let Some(out)=sender.upgrade() else {break};
+                        worker.send(codex::Command::Input(out, serde_json::from_str(&text)?)).await?;
                     }
                     None | Some(Err(_) | Ok(Message::Close(_))) => break,
                     _ => {}
@@ -67,27 +69,34 @@ pub async fn send(ws: &mut WebSocket, event: Value) -> Result<()> {
 }
 
 #[derive(Clone)]
-pub struct Registry(watch::Sender<Vec<Arc<Project>>>);
+pub struct Registry(watch::Sender<Vec<Arc<Project>>>, pub Store);
 
 impl Registry {
-    pub fn new() -> Self {
-        Self(watch::Sender::new(Vec::new()))
+    pub fn new(store: Store) -> Result<Self> {
+        let registry = Self(watch::Sender::new(Vec::new()), store);
+        registry.publish(vec![])?;
+        Ok(registry)
     }
 
     pub fn register(&self, folders: &[PathBuf]) -> Result<()> {
-        let folders = canonical_folders(folders)?;
+        self.publish(canonical_folders(folders)?)
+    }
+
+    fn publish(&self, paths: Vec<PathBuf>) -> Result<()> {
+        let records = self.1.register(paths)?;
         self.0.send_if_modified(|projects| {
             let before = projects.len();
-            for path in folders {
-                if !projects.iter().any(|project| project.path == path) {
+            for record in records {
+                if !projects.iter().any(|p| p.id == record.id) {
                     projects.push(Arc::new(Project {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        path,
+                        id: record.id,
+                        path: record.path,
+                        store: self.1.clone(),
                         worker: Mutex::default(),
                     }));
                 }
             }
-            projects.len() != before
+            before != projects.len()
         });
         Ok(())
     }
@@ -137,7 +146,8 @@ mod tests {
 
     #[test]
     fn registration_deduplicates_and_validates_before_publishing() {
-        let registry = Registry::new();
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let registry = Registry::new(Store::open(file.clone()).unwrap()).unwrap();
         registry.register(&[".".into(), "src/..".into()]).unwrap();
         let first = registry.0.borrow()[0].clone();
         assert!(
@@ -150,5 +160,6 @@ mod tests {
         assert_eq!(registry.0.borrow().len(), 2);
         assert!(Arc::ptr_eq(&first, &registry.find(&first.id).unwrap()));
         assert!(registry.find("src").is_none());
+        std::fs::remove_file(file).unwrap();
     }
 }

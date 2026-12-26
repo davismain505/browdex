@@ -1,8 +1,10 @@
 mod codex;
+mod events;
 #[cfg(unix)]
 mod ipc;
 mod projects;
 mod response;
+mod store;
 mod tailscale;
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -52,11 +54,14 @@ async fn main() -> Result<()> {
     if ipc::join(options.port, &folders).await? {
         return Ok(());
     }
-    let registry = projects::Registry::new();
-    registry.register(&folders)?;
+
     let (ip, login) = tailscale::local_identity().await?;
     let listener = TcpListener::bind((ip, options.port)).await?;
     let port = listener.local_addr()?.port();
+    let registry = projects::Registry::new(store::Store::open(
+        store::state_dir()?.join(format!("history-{port}.json")),
+    )?)?;
+    registry.register(&folders)?;
     let host = if port == 80 {
         ip.to_string()
     } else {

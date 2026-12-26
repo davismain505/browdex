@@ -21,13 +21,17 @@ const lastProject = 'browdex:active-project';
 function projectState({id, path}) {
   const storageKey = 'browdex:' + path;
   const saved = JSON.parse(sessionStorage.getItem(storageKey) || 'null');
-  const chats = saved?.chats?.length ? saved.chats : [structuredClone(guide)];
+  const chats = saved?.chats || [];
+  if (!chats.some(c => c.id === 'guide')) chats.push(structuredClone(guide));
+  const selected = chats.find(c => c.id === saved?.active);
+  const current = selected || (saved?.active ? {id:saved.active, title:'New chat', turns:[]} : chats[0]);
   const name = path.split(/[\\/]/).filter(Boolean).pop() || path;
   return {
     id, path, name, storageKey, chats,
-    chat: chats.find(c => c.id === saved?.active) || chats[0],
+    chat: current, preferred: saved?.active, local: chats, savedTarget: saved?.target,
+    submitted: saved?.submitted, sending: false, synced:false,
     folded: new Set(), target: null, pending: null, requests: [],
-    draft: '', scroll: 0, model: '', access: 'read', models: [],
+    draft: saved?.draft || '', scroll: 0, model: saved?.model || '', access: saved?.access || 'read', models: [],
     socket: null, connected: false, loadingServers: false, error: '', unread: false,
   };
 }
@@ -65,15 +69,106 @@ function notice(text) {
   $('notice').hidden = !text;
 }
 
-function save(project = active) {
+// Keep drafts and unimported legacy chats in this tab. The project snapshot
+// is authoritative for every chat that has made it to the server.
+function save(p = active) {
+  if (!p) return;
+  if (p === active) {
+    p.draft = question.value;
+    p.access = $('access').value;
+    if (p.models.length) p.model = $('model').value;
+  }
   try {
-    sessionStorage.setItem(project.storageKey, JSON.stringify({
-      chats: project.chats.map(c => ({...c, turns: c.turns.filter(t => t !== project.pending)})),
-      active: project.chat.id,
+    sessionStorage.setItem(p.storageKey, JSON.stringify({
+      chats: p.local, active: p.chat.id, draft: p.draft, target: p.target || p.savedTarget,
+      submitted: p.submitted, access: p.access, model: p.model,
     }));
   } catch {
-    notice('The tab’s storage is full. New messages will be lost on reload.');
+    notice('The tab’s storage is full. Your draft may be lost on reload.');
   }
+}
+
+function refreshPage() {
+  for (const p of projects.values()) save(p);
+  location.reload();
+}
+
+window.addEventListener('pagehide', () => save());
+
+function syncTarget(p) {
+  const parent = p.chat.turns.find(t => t.id === p.target?.turn);
+  const section = parent?.sections?.[p.target?.section];
+  if (!section) p.target = null;
+  if (active !== p) return;
+  $('focus-bar').hidden = !section;
+  if (section) $('focus-bar').querySelector('span').textContent = 'Replying to ' + section.heading;
+  question.placeholder = section ? 'Ask about this section…' : 'Ask Codex anything…';
+}
+
+function reconcile(p, msg) {
+  const previous = p.pending?.id;
+  const oldRequest = p.requests[0];
+  const accepted = p.submitted && msg.chats.find(c => c.turns.some(t => t.id === p.submitted.id));
+  const ids = new Set(msg.chats.map(c => c.id));
+  p.local = p.local.filter(c => !ids.has(c.id));
+  if (!ids.has('guide') && !p.local.some(c => c.id === 'guide')) p.local.push(structuredClone(guide));
+  p.chats = [...msg.chats, ...p.local];
+  const current = p.chats.find(c => c.id === p.chat.id);
+  const running = msg.chats.find(c => c.turns.some(t => t.id === msg.pending));
+  const blank = !p.chat.turns.length && (p.synced || p.preferred) && !p.removing;
+  p.chat = running || accepted || (!p.synced && !p.preferred ? p.chats[0] : current)
+    || (blank ? p.chat : p.chats[0]);
+  p.pending = running?.turns.find(t => t.id === msg.pending);
+  if (p.pending) {
+    p.pending.activity = msg.activity;
+    p.pending.model = msg.model;
+    for (let t = p.pending; t?.parent; t = p.chat.turns.find(x => x.id === t.parent.turn)) {
+      p.folded.delete(t.parent.turn + ':' + t.parent.section);
+    }
+  }
+  p.requests = msg.requests;
+  p.target ||= p.savedTarget;
+  p.savedTarget = null;
+  if (accepted) {
+    if ((p === active ? question.value : p.draft).trim() === p.submitted.question) {
+      p.draft = '';
+      if (active === p) question.value = '';
+    }
+    p.target = null;
+  }
+  if (accepted || !p.synced) {
+    p.submitted = null;
+    p.sending = false;
+  }
+  if (p.removing) {
+    if (p.removing === 'all') p.local = [structuredClone(guide)];
+    else p.local = p.local.filter(c => c.id !== p.removing);
+    p.chats = [...msg.chats, ...p.local];
+    p.chat = p.chats[0];
+    p.removing = null;
+    p.target = null;
+    p.draft = '';
+    if (active === p) question.value = '';
+  }
+  p.synced = true;
+  syncTarget(p);
+  save(p);
+  const changed = previous !== p.pending?.id;
+  if (changed) p.jumpTo = p.pending?.id || previous;
+  if (active !== p) {
+    if (previous && !p.pending) p.unread = true;
+    sidebar();
+    return;
+  }
+  if (oldRequest && oldRequest.id !== p.requests[0]?.id) dialog.close();
+  render();
+  resize();
+  if (p.jumpTo) {
+    $('turn-' + p.jumpTo)?.scrollIntoView({block:'nearest'});
+    p.jumpTo = null;
+  }
+  if (p.requests.length && (!dialog.open || !oldRequest)) review();
+  notice(msg.saveError || (msg.accepting ? '' : 'Update pending. New turns will resume after refresh.'));
 }
 
 function sidebar() {
@@ -108,6 +203,7 @@ function switchProject(p) {
   document.body.classList.remove('show-nav');
   if (active === p) return;
   if (active) {
+    save();
     active.draft = question.value;
     active.scroll = $('scroll').scrollTop;
     active.access = $('access').value;
@@ -125,12 +221,7 @@ function switchProject(p) {
   $('access').value = p.access;
   $('access').onchange();
   displayModels();
-  $('focus-bar').hidden = !p.target;
-  if (p.target) {
-    const parent = p.chat.turns.find(t => t.id === p.target.turn);
-    $('focus-bar').querySelector('span').textContent = 'Replying to ' + parent.sections[p.target.section].heading;
-  }
-  question.placeholder = p.target ? 'Ask about this section…' : 'Ask Codex anything…';
+  syncTarget(p);
   if (!p.socket) connect(p);
   statusBar();
   render();
@@ -158,7 +249,7 @@ function chatMenu() {
 }
 
 function openChat(c) {
-  if (!active || active.pending || active.chat === c) return;
+  if (!active || active.pending || active.sending || active.chat === c) return;
   active.chat = c;
   document.body.classList.remove('show-nav');
   clearTarget();
@@ -170,7 +261,7 @@ function openChat(c) {
 }
 
 function newChat() {
-  if (!active || active.pending) return;
+  if (!active || active.pending || active.sending) return;
   openChat({id: newId(), title: 'New chat', turns: []});
   question.focus();
 }
@@ -192,6 +283,7 @@ function selectSection(turn, i, card) {
   question.placeholder = 'Ask about this section…';
   question.focus({preventScroll: true});
   card.scrollIntoView({block: 'nearest'});
+  save();
 }
 
 function link(label, href) {
@@ -336,7 +428,7 @@ function render() {
   document.title = active.chat.title + ' · ' + active.name + ' · Browdex';
   $('title').textContent = active.chat.title;
   $('actions').hidden = !active.chat.turns.length || active.chat.id === 'guide';
-  $('actions').disabled = $('history').disabled = $('create').disabled = !!active.pending;
+  $('actions').disabled = $('history').disabled = $('create').disabled = !!active.pending || active.sending || !active.synced;
   sidebar();
   chatMenu();
   thread.replaceChildren();
@@ -365,7 +457,7 @@ function resize() {
 function controls() {
   if (!active) return;
   const submit = $('submit');
-  submit.disabled = !active.connected || (!active.pending && !question.value.trim());
+  submit.disabled = !active.connected || active.sending || (!active.pending && !question.value.trim());
   submit.setAttribute('aria-label', active.pending ? 'Stop' : 'Send');
   submit.querySelector('use').setAttribute('href', active.pending ? '#stop' : '#up');
   submit.type = active.pending ? 'button' : 'submit';
@@ -378,9 +470,18 @@ function send(data) { active.socket.send(JSON.stringify(data)); }
 function ask(event) {
   event.preventDefault();
   const text = question.value.trim();
-  if (!active || !text || active.pending || !active.connected) return;
+  if (!active || !text || active.pending || active.sending || !active.connected) return;
+  const chat = active.chat.id === 'guide' && !active.target ? {id:newId(), turns:[]} : active.chat;
+  if (!chat.turns.length) {
+    const base = text.slice(0, 64);
+    chat.title = base;
+    let number = 2;
+    while (active.chats.some(c => c.title === chat.title)) chat.title = base + ' (' + number++ + ')';
+  }
   const message = {
-    type: 'ask', question: text, history: contextFor(active.chat.turns, active.target),
+    type: 'ask', turnId: newId(), chatId: chat.id, title: chat.title, parent: active.target,
+    import: active.local.includes(chat) ? chat.turns : [],
+    question: text, history: contextFor(chat.turns, active.target),
     model: $('model').value || null, writable: $('access').value === 'write',
   };
   if (new Blob([JSON.stringify(message)]).size > 2 * 1024 * 1024) {
@@ -388,44 +489,11 @@ function ask(event) {
     return;
   }
   notice('');
-  if (active.chat.id === 'guide' && !active.target) active.chat = {id: newId(), turns: []};
-  if (!active.chat.turns.length) {
-    const base = text.slice(0, 64);
-    active.chat.title = base;
-    let number = 2;
-    while (active.chats.some(chat => chat.title === active.chat.title)) {
-      active.chat.title = base + ' (' + number++ + ')';
-    }
-    active.chats.unshift(active.chat);
-  }
-  if (active.target) active.folded.delete(active.target.turn + ':' + active.target.section);
-  active.pending = {id: newId(), parent: active.target, question: text, activity: []};
-  active.chat.turns.push(active.pending);
-  clearTarget();
-  question.value = '';
-  resize();
-  render();
-  $('turn-' + active.pending.id).scrollIntoView({block: 'nearest'});
+  active.sending = true;
+  active.submitted = {id:message.turnId, question:text};
+  save();
+  controls();
   send(message);
-}
-
-function finish(p, answer, error) {
-  if (!p.pending) return;
-  const id = p.pending.id;
-  if (active === p && p.requests.length) dialog.close();
-  p.requests = [];
-  p.pending.sections = answer?.sections;
-  p.pending.error = error;
-  p.pending = null;
-  save(p);
-  if (p !== active) {
-    p.unread = true;
-    p.jumpTo = id;
-    sidebar();
-    return;
-  }
-  render();
-  $('turn-' + id).scrollIntoView({block: 'start'});
 }
 
 function modal(title, ...content) {
@@ -440,11 +508,10 @@ function closeModal() {
 }
 
 function respond(allow, content = null) {
-  const request = active.requests.shift();
-  sidebar();
-  send({type:'reply', id:request.id, allow, content});
+  const request = active.requests[0];
+  if (!request || !active.connected) return;
+  send({type:'reply', turnId:request.turnId, id:request.id, allow, content});
   dialog.close();
-  if (active.requests.length) review();
 }
 
 function field(form, label, spec, required) {
@@ -571,7 +638,18 @@ function statusBar() {
 }
 
 function receive(p, msg) {
+  if (msg.turnId && msg.turnId !== p.pending?.id && msg.type !== 'rejected') return;
   switch (msg.type) {
+    case 'snapshot':
+      reconcile(p, msg);
+      break;
+    case 'rejected':
+      p.sending = false;
+      p.submitted = null;
+      p.removing = null;
+      save(p);
+      if (active === p) { controls(); notice(msg.message); }
+      break;
     case 'ready':
       p.connected = true;
       if (active === p) statusBar();
@@ -595,8 +673,6 @@ function receive(p, msg) {
       current.replaceWith(replacement);
       break;
     }
-    case 'done': finish(p, msg.answer); break;
-    case 'failed': finish(p, null, msg.message); break;
     case 'request':
       p.requests.push(msg);
       if (p === active && p.requests.length === 1) review();
@@ -622,38 +698,58 @@ function receive(p, msg) {
 
 function connect(p) {
   p.error = '';
-  p.socket = new WebSocket('ws://' + location.host + '/session/' + p.id);
-  p.socket.onmessage = event => receive(p, JSON.parse(event.data));
-  p.socket.onclose = () => {
+  p.preferred = p.chat.id;
+  if (!p.socket && !sessionStorage.getItem(p.storageKey)) p.preferred = null;
+  p.synced = false;
+  const socket = p.socket = new WebSocket('ws://' + location.host + '/session/' + p.id);
+  socket.onmessage = event => { if (p.socket === socket) receive(p, JSON.parse(event.data)); };
+  socket.onclose = () => {
+    if (p.socket !== socket) return;
     p.connected = false;
     if (p === active && p.loadingServers) showServers({error: 'Disconnected'});
     p.loadingServers = false;
     p.error ||= 'Project connection lost. Reconnect to retry.';
-    finish(p, null, p.error);
+    if (active === p && p.requests.length) dialog.close();
+    p.requests = [];
+    setTimeout(() => {
+      if (p.socket === socket && directory.readyState === WebSocket.OPEN) connect(p);
+    }, 1200);
     if (active === p) statusBar();
     else sidebar();
   };
 }
 
 function watchProjects() {
-  directory = new WebSocket('ws://' + location.host + '/projects');
+  const listing = directory = new WebSocket('ws://' + location.host + '/projects');
   directory.onmessage = event => {
     const msg = JSON.parse(event.data);
     if (msg.type === 'error') {
       directory.error = msg.message;
       return;
     }
+    if (msg.type === 'refresh') return refreshPage();
+    if (msg.type === 'css') {
+      $('styles').href = '/style.css?v=' + Date.now();
+      return;
+    }
     port = msg.port;
     for (const project of msg.projects) {
-      if (!projects.has(project.id)) projects.set(project.id, projectState(project));
+      const existing = projects.get(project.path);
+      if (!existing) projects.set(project.path, projectState(project));
+      else if (existing.id !== project.id || existing.socket?.readyState === WebSocket.CLOSED) {
+        existing.id = project.id;
+        if (existing.socket) connect(existing);
+      }
     }
     if (!active) {
       const last = sessionStorage.getItem(lastProject);
       const selected = Array.from(projects.values()).find(p => p.path === last);
       switchProject(selected || projects.values().next().value);
-    } else sidebar();
+    } else statusBar();
   };
   directory.onclose = () => {
+    if (directory !== listing) return;
+    setTimeout(() => { if (directory === listing) watchProjects(); }, 1500);
     directory.error ||= 'Project list disconnected. Check that Browdex is running.';
     statusBar();
   };
@@ -664,7 +760,7 @@ $('composer').onsubmit = ask;
 $('submit').onclick = event => {
   if (!active?.pending) return;
   event.preventDefault();
-  send({type: 'stop'});
+  send({type: 'stop', turnId:active.pending.id});
 };
 question.oninput = resize;
 question.onkeydown = event => {
@@ -703,19 +799,18 @@ $('servers').onclick = () => {
 };
 $('settings').onclick = () => {
   const reset = button('Clear history', 'danger', () => {
-    if (!confirm('Clear all chats in this tab for this workspace?')) return;
-    sessionStorage.removeItem(active.storageKey);
-    active.chats = [structuredClone(guide)];
+    if (!confirm('Delete this project’s shared chats on the server and its legacy chats in this tab?')) return;
+    active.removing = 'all';
+    send({type:'clear'});
     dialog.close();
-    openChat(active.chats[0]);
   });
-  reset.disabled = !!active.pending || !active.storageKey;
+  reset.disabled = !!active.pending || !active.connected;
   modal('Settings',
     node('strong', '', 'Workspace'), node('pre', '', active.path),
     node('strong', '', 'Command sandbox'),
     node('p', '', 'Choose Read only or Workspace write below your message. MCP tools have separate permissions and can make changes in either mode.'),
     node('strong', '', 'Chat history'),
-    node('p', '', 'Chats are stored in this browser tab for this workspace. Reloading keeps them. Closing the tab normally clears them.'),
+    node('p', '', 'New chats are saved on the server and shared across your devices. Clear history deletes them for this project and clears older chats in this tab. It does not remove file edits or provider logs.'),
     reset);
 };
 $('actions').onclick = () => {
@@ -726,6 +821,7 @@ $('rename').onclick = () => {
   $('chat-menu').hidePopover();
   const title = prompt('Rename chat', active.chat.title)?.trim();
   if (title) {
+    if (!active.local.includes(active.chat)) return send({type:'rename',chatId:active.chat.id,title});
     active.chat.title = title;
     $('title').textContent = title;
     document.title = title + ' · ' + active.name + ' · Browdex';
@@ -735,7 +831,14 @@ $('rename').onclick = () => {
 };
 $('delete').onclick = () => {
   $('chat-menu').hidePopover();
-  if (!confirm('Delete this chat and all its replies?')) return;
+  const local = active.local.includes(active.chat);
+  if (!confirm(local ? 'Delete this tab’s chat and replies?' : 'Delete this chat and its replies on the server for all devices?')) return;
+  if (!local) {
+    active.removing = active.chat.id;
+    send({type:'delete', chatId:active.chat.id});
+    return;
+  }
+  active.local = active.local.filter(c => c !== active.chat);
   active.chats = active.chats.filter(c => c !== active.chat);
   openChat(active.chats[0]);
 };
